@@ -3,16 +3,103 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+import json
+import logging
+import time
+from collections import deque
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .orchestrator import MultiOrchestrator
 
 try:
     from fastapi import FastAPI
-    from fastapi.responses import HTMLResponse, JSONResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 except ImportError:
     raise ImportError("Install web extras: pip install stokowski[web]")
+
+
+class LogBuffer:
+    """Circular buffer of captured log entries with pub/sub for SSE."""
+
+    def __init__(self, maxlen: int = 500) -> None:
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq = 0
+        # list of (loop, queue) pairs — one per active SSE subscriber
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+
+    def append(self, entry: dict[str, Any]) -> None:
+        self._seq += 1
+        entry["seq"] = self._seq
+        self._entries.append(entry)
+        for loop, q in self._subscribers:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, entry)
+            except Exception:
+                pass
+
+    def subscribe(self) -> asyncio.Queue:
+        """Register a new SSE subscriber. Must be called from a running event loop."""
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        self._subscribers.append((loop, q))
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        self._subscribers = [(l, sq) for l, sq in self._subscribers if sq is not q]
+
+    def all_entries(self) -> list[dict[str, Any]]:
+        return list(self._entries)
+
+    @property
+    def latest_seq(self) -> int:
+        return self._seq
+
+
+class LogCaptureHandler(logging.Handler):
+    """Logging handler that feeds records into a LogBuffer.
+
+    Drops records whose message starts with 'HTTP Request' (uvicorn access noise).
+    Picks up extra= fields (e.g. capture=True, linked_to='SYN-123') as attributes.
+    """
+
+    _SKIP_PREFIXES = ("HTTP Request",)
+
+    def __init__(self, buffer: LogBuffer) -> None:
+        super().__init__()
+        self._buf = buffer
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            for prefix in self._SKIP_PREFIXES:
+                if msg.startswith(prefix):
+                    return
+
+            attrs: dict[str, Any] = {}
+            for key in ("capture", "linked_to"):
+                if hasattr(record, key):
+                    attrs[key] = getattr(record, key)
+
+            # Strip redundant "[<linked_to>] " prefix — the tag chip renders it visually
+            linked_to = attrs.get("linked_to")
+            if linked_to:
+                prefix = f"[{linked_to}] "
+                if msg.startswith(prefix):
+                    msg = msg[len(prefix):]
+
+            self._buf.append(
+                {
+                    "ts": record.created,
+                    "level": record.levelname,
+                    "logger": record.name,
+                    "msg": msg,
+                    "attrs": attrs,
+                }
+            )
+        except Exception:
+            self.handleError(record)
+
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -31,69 +118,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --border:    #1c1c1c;
     --border-hi: #2a2a2a;
     --text:      #e8e8e0;
-    --muted:     #555550;
-    --dim:       #333330;
+    --muted:     #bbbbbb;
+    --dim:       #888880;
     --amber:     #e8b84b;
-    --amber-dim: #6b5220;
+    --amber-dim: #9b6230;
     --green:     #4cba6e;
     --red:       #d95f52;
     --blue:      #5b9cf6;
     --font:      'IBM Plex Mono', monospace;
+    --font-size: 15px;
   }
 
-  html.light {
-    --bg:        #f5f5f2;
-    --surface:   #ffffff;
-    --border:    #e0e0da;
-    --border-hi: #c8c8c0;
-    --text:      #1a1a18;
-    --muted:     #88887e;
-    --dim:       #c0c0b8;
-    --amber:     #a06800;
-    --amber-dim: #c89030;
-    --green:     #267040;
-    --red:       #b83028;
-    --blue:      #2458b8;
+  @media (min-width: 900px) {
+    :root {
+        --font-size: 20px;
+    }
   }
-
-  html.light body::before { opacity: 0.12; }
-  html.light .agent-card:hover { background: #eeeeeb; }
-
-  /* Light mode — thinking log */
-  html.light .think-item { border-left-color: #d0d0c8; }
-  html.light .think-item::before { background: #aaa; border-color: var(--bg); }
-  html.light .think-item.tool { border-left-color: #a8d8b8; }
-  html.light .think-item.tool::before { background: #267040; }
-  html.light .think-badge { background: #e4e4e0; color: #555; }
-  html.light .think-badge.tool { background: #cce8d4; color: #267040; }
-  html.light .think-badge.result { background: #faedc0; color: #a06800; }
-  html.light .think-time { color: #aaa; }
-  html.light .think-text { color: #444; }
-  html.light .think-tool-name { color: #267040; }
-  html.light .think-input { background: #f0f0ec; border-color: #d8d8d0; color: #555; }
-
-  /* Light mode — comment items */
-  html.light .comment-item { border-left-color: var(--border-hi); }
-  html.light .comment-item::before { background: #bbb; border-color: var(--bg); }
-  html.light .comment-item.tracking { border-left-color: var(--amber-dim); }
-  html.light .comment-item.tracking::before { background: var(--amber-dim); border-color: var(--amber-dim); }
-  html.light .comment-badge { background: rgba(160,104,0,0.08); border-color: var(--amber-dim); }
-  html.light .comment-time { color: #aaa; }
-  html.light .comment-text { color: var(--text); }
-  html.light .comment-text.muted { color: var(--muted); }
-  html.light .comment-placeholder { color: var(--muted); }
-
-  /* Light mode — drawer chrome */
-  html.light .modal-overlay { background: rgba(0,0,0,0.25); }
-  html.light .modal-drawer { background: var(--surface); border-left-color: var(--border-hi); }
-  html.light .drawer-section-header { color: var(--muted); border-color: var(--border); }
-  html.light .drawer-live-badge { background: rgba(38,112,64,0.1); color: var(--green); border-color: rgba(38,112,64,0.25); }
 
   html, body {
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
-    font-size: 13px;
+    font-size: var(--font-size);
     line-height: 1.5;
     min-height: 100vh;
     -webkit-font-smoothing: antialiased;
@@ -138,14 +184,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .logo-name {
-    font-size: 22px;
+    font-size: 1.5rem;
     font-weight: 600;
     letter-spacing: -0.5px;
     color: var(--text);
   }
 
   .logo-tag {
-    font-size: 11px;
+    font-size: 0.8rem;
     font-weight: 300;
     color: var(--muted);
     letter-spacing: 0.08em;
@@ -156,25 +202,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     gap: 24px;
-  }
-
-  .theme-toggle {
-    background: transparent;
-    border: 1px solid var(--border-hi);
-    color: var(--muted);
-    font-family: var(--font);
-    font-size: 10px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    padding: 4px 10px;
-    border-radius: 2px;
-    cursor: pointer;
-    transition: border-color 0.15s, color 0.15s;
-  }
-  .theme-toggle:hover {
-    border-color: var(--amber-dim);
-    color: var(--amber);
   }
 
   .status-dot {
@@ -198,7 +225,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .timestamp {
-    font-size: 11px;
+    font-size: 0.8rem;
     color: var(--muted);
     font-weight: 300;
     letter-spacing: 0.04em;
@@ -235,7 +262,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .metric-label {
-    font-size: 10px;
+    font-size: 0.6rem;
     font-weight: 500;
     letter-spacing: 0.12em;
     text-transform: uppercase;
@@ -244,7 +271,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .metric-value {
-    font-size: 32px;
+    font-size: 2rem;
     font-weight: 600;
     color: var(--text);
     line-height: 1;
@@ -257,7 +284,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .metric-sub {
-    font-size: 11px;
+    font-size: 0.7rem;
     color: var(--muted);
     margin-top: 6px;
     font-weight: 300;
@@ -272,7 +299,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .section-title {
-    font-size: 10px;
+    font-size: 0.6rem;
     font-weight: 500;
     letter-spacing: 0.14em;
     text-transform: uppercase;
@@ -286,7 +313,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .section-count {
-    font-size: 10px;
+    font-size: 0.6rem;
     color: var(--dim);
     font-weight: 300;
   }
@@ -305,11 +332,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--surface);
     padding: 18px 24px;
     display: grid;
-    grid-template-columns: 100px 1fr auto;
+    grid-template-columns: 100px minmax(0, 1fr) auto;
     gap: 16px;
     align-items: start;
     transition: background 0.15s;
-    cursor: pointer;
   }
 
   .agent-card:hover {
@@ -317,7 +343,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .agent-id {
-    font-size: 13px;
+    font-size: 0.8rem;
     font-weight: 600;
     color: var(--amber);
     letter-spacing: 0.02em;
@@ -331,7 +357,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .status-pill {
-    font-size: 10px;
+    font-size: 0.6rem;
     font-weight: 500;
     letter-spacing: 0.1em;
     text-transform: uppercase;
@@ -361,14 +387,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .status-pill.pending    { background: transparent;          color: var(--muted); border: 1px solid var(--border-hi); }
   .status-pill.gate { background: rgba(232, 184, 75, 0.08); color: var(--amber-dim); border: 1px solid var(--amber-dim); }
 
+  .agent-activity {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+
   .agent-msg {
-    font-size: 12px;
+    font-size: 0.9rem;
     color: var(--muted);
     font-weight: 300;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 620px;
+  }
+
+  .agent-elapsed {
+    font-size: 0.7rem;
+    color: var(--dim);
+    font-weight: 300;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .agent-meta {
@@ -377,14 +416,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .agent-tokens {
-    font-size: 12px;
+    font-size: 0.9rem;
     color: var(--text);
     font-weight: 500;
     margin-bottom: 3px;
   }
 
   .agent-turns {
-    font-size: 11px;
+    font-size: 0.7rem;
     color: var(--muted);
     font-weight: 300;
   }
@@ -423,7 +462,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .project-tile-name {
-    font-size: 13px;
+    font-size: 0.8rem;
     font-weight: 600;
     color: var(--amber);
     letter-spacing: 0.02em;
@@ -438,7 +477,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border: 1px solid var(--border-hi);
     color: var(--muted);
     font-family: var(--font);
-    font-size: 10px;
+    font-size: 0.6rem;
     font-weight: 500;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -462,7 +501,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 6px;
-    font-size: 11px;
+    font-size: 0.7rem;
   }
 
   .project-stat {
@@ -472,7 +511,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .project-stat-label {
-    font-size: 9px;
+    font-size: 0.6rem;
     color: var(--muted);
     letter-spacing: 0.1em;
     text-transform: uppercase;
@@ -481,7 +520,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .project-stat-value {
     color: var(--text);
     font-weight: 500;
-    font-size: 13px;
+    font-size: 0.8rem;
   }
 
   /* ── Filter dropdown ── */
@@ -490,7 +529,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     border: 1px solid var(--border-hi);
     color: var(--text);
     font-family: var(--font);
-    font-size: 11px;
+    font-size: 0.7rem;
     padding: 4px 8px;
     border-radius: 2px;
     cursor: pointer;
@@ -510,7 +549,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     gap: 14px;
     align-items: center;
     border-bottom: 1px solid var(--border);
-    font-size: 12px;
+    font-size: 0.9rem;
   }
 
   .queue-card:last-child {
@@ -520,7 +559,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .queue-id {
     color: var(--amber);
     font-weight: 600;
-    font-size: 12px;
+    font-size: 0.9rem;
   }
 
   .queue-title {
@@ -532,7 +571,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .queue-reason {
-    font-size: 10px;
+    font-size: 0.6rem;
     color: var(--muted);
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -547,7 +586,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .agent-project {
-    font-size: 10px;
+    font-size: 0.6rem;
     color: var(--muted);
     letter-spacing: 0.05em;
     margin-top: 2px;
@@ -563,7 +602,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .empty-title {
-    font-size: 13px;
+    font-size: 0.8rem;
     color: var(--dim);
     margin-bottom: 6px;
     font-weight: 300;
@@ -571,7 +610,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .empty-sub {
-    font-size: 11px;
+    font-size: 0.7rem;
     color: var(--border-hi);
     font-weight: 300;
   }
@@ -593,7 +632,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .stat-label {
-    font-size: 10px;
+    font-size: 0.6rem;
     color: var(--muted);
     font-weight: 300;
     letter-spacing: 0.1em;
@@ -601,7 +640,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .stat-value {
-    font-size: 12px;
+    font-size: 0.9rem;
     color: var(--text);
     font-weight: 500;
   }
@@ -634,6 +673,135 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     100% { transform: scaleX(0) translateX(100%); }
   }
 
+  /* ── Log panel ── */
+  .log-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    margin-bottom: 32px;
+  }
+
+  .log-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .log-filter {
+    background: var(--surface);
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 0.65rem;
+    padding: 3px 8px;
+    border-radius: 2px;
+    cursor: pointer;
+    min-width: 160px;
+  }
+
+  .log-filter:focus { outline: none; border-color: var(--amber-dim); }
+
+  .log-clear-btn {
+    background: transparent;
+    border: 1px solid var(--border-hi);
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 0.6rem;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 3px 10px;
+    border-radius: 2px;
+    cursor: pointer;
+    transition: all 0.15s;
+    margin-left: auto;
+  }
+
+  .log-clear-btn:hover { border-color: var(--amber-dim); color: var(--amber); }
+
+  .log-scroll {
+    height: 260px;
+    overflow-y: auto;
+    font-size: 0.72rem;
+    line-height: 1.6;
+    padding: 8px 0;
+    scroll-behavior: smooth;
+  }
+
+  .log-scroll::-webkit-scrollbar { width: 4px; }
+  .log-scroll::-webkit-scrollbar-track { background: var(--surface); }
+  .log-scroll::-webkit-scrollbar-thumb { background: var(--border-hi); border-radius: 2px; }
+
+  .log-entry {
+    display: grid;
+    grid-template-columns: 76px 52px 1fr;
+    gap: 12px;
+    padding: 2px 16px;
+    transition: background 0.1s;
+  }
+
+  .log-entry:hover { background: #141414; }
+
+  .log-ts { color: var(--dim); font-weight: 300; white-space: nowrap; }
+
+  .log-lvl {
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    font-size: 0.6rem;
+    padding-top: 2px;
+  }
+
+  .log-lvl.DEBUG    { color: var(--dim); }
+  .log-lvl.INFO     { color: var(--blue); }
+  .log-lvl.WARNING  { color: var(--amber); }
+  .log-lvl.ERROR    { color: var(--red); }
+  .log-lvl.CRITICAL { color: var(--red); font-weight: 600; }
+
+  .log-msg { color: var(--muted); word-break: break-all; }
+
+  .log-tag {
+    display: inline-block;
+    font-size: 0.55rem;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 0 5px;
+    border-radius: 2px;
+    margin-right: 6px;
+    border: 1px solid var(--amber-dim);
+    color: var(--amber);
+    vertical-align: middle;
+    line-height: 1.6;
+  }
+
+  .log-empty {
+    padding: 32px;
+    text-align: center;
+    font-size: 0.7rem;
+    color: var(--dim);
+    font-weight: 300;
+  }
+
+  .log-autoscroll-btn {
+    background: transparent;
+    border: 1px solid var(--border-hi);
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 0.6rem;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 3px 10px;
+    border-radius: 2px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+
+  .log-autoscroll-btn.on { border-color: var(--amber-dim); color: var(--amber); }
+  .log-autoscroll-btn:hover { border-color: var(--amber-dim); color: var(--amber); }
+
   /* ── Footer ── */
   footer {
     display: flex;
@@ -645,296 +813,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
 
   .footer-left {
-    font-size: 11px;
+    font-size: 0.7rem;
     color: var(--dim);
     font-weight: 300;
   }
 
   .footer-right {
-    font-size: 11px;
+    font-size: 0.7rem;
     color: var(--dim);
     font-weight: 300;
-  }
-
-  /* ── Comment drawer ── */
-  .modal-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0,0,0,0.65);
-    z-index: 200;
-    display: flex;
-    justify-content: flex-end;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.18s;
-  }
-
-  .modal-overlay.open {
-    opacity: 1;
-    pointer-events: all;
-  }
-
-  .modal-drawer {
-    background: #0d0d0d;
-    border-left: 1px solid var(--border-hi);
-    width: 560px;
-    max-width: 92vw;
-    height: 100vh;
-    display: flex;
-    flex-direction: column;
-    transform: translateX(100%);
-    transition: transform 0.18s;
-    overflow: hidden;
-  }
-
-  .modal-overlay.open .modal-drawer {
-    transform: translateX(0);
-  }
-
-  .modal-header {
-    padding: 20px 24px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-shrink: 0;
-    gap: 12px;
-  }
-
-  .modal-header-left {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    overflow: hidden;
-    min-width: 0;
-  }
-
-  .modal-issue-id {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--amber);
-    flex-shrink: 0;
-  }
-
-  .modal-issue-title {
-    font-size: 12px;
-    color: var(--muted);
-    font-weight: 300;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .modal-close {
-    background: transparent;
-    border: 1px solid var(--border-hi);
-    color: var(--muted);
-    font-family: var(--font);
-    font-size: 10px;
-    font-weight: 500;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 4px 10px;
-    border-radius: 2px;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: all 0.15s;
-  }
-
-  .modal-close:hover {
-    border-color: var(--amber-dim);
-    color: var(--amber);
-  }
-
-  .modal-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 20px 24px;
-  }
-
-  .comment-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-  }
-
-  .comment-item {
-    padding: 14px 0 14px 16px;
-    border-left: 2px solid var(--border);
-    position: relative;
-  }
-
-  .comment-item + .comment-item {
-    border-top: none;
-    margin-top: 0;
-  }
-
-  .comment-item.tracking {
-    border-left-color: var(--amber-dim);
-  }
-
-  .comment-item::before {
-    content: '';
-    position: absolute;
-    left: -5px;
-    top: 20px;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--border-hi);
-    border: 1px solid var(--border);
-  }
-
-  .comment-item.tracking::before {
-    background: var(--amber-dim);
-    border-color: var(--amber-dim);
-  }
-
-  .comment-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 6px;
-  }
-
-  .comment-badge {
-    font-size: 9px;
-    font-weight: 500;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    padding: 1px 6px;
-    border-radius: 2px;
-    background: rgba(232, 184, 75, 0.08);
-    color: var(--amber);
-    border: 1px solid var(--amber-dim);
-  }
-
-  .comment-time {
-    font-size: 10px;
-    color: #707070;
-    font-weight: 300;
-    letter-spacing: 0.03em;
-  }
-
-  .comment-text {
-    font-size: 12px;
-    color: var(--text);
-    font-weight: 300;
-    white-space: pre-wrap;
-    word-break: break-word;
-    line-height: 1.65;
-  }
-
-  .comment-text.muted {
-    color: var(--muted);
-  }
-
-  .comment-placeholder {
-    text-align: center;
-    padding: 48px 0;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 300;
-    letter-spacing: 0.04em;
-  }
-
-  /* ── Drawer section headers ── */
-  .drawer-section-header {
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-    color: var(--muted);
-    padding: 20px 0 8px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .drawer-section-header:first-child { padding-top: 4px; }
-
-  .drawer-live-badge {
-    font-size: 9px;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 2px;
-    background: rgba(76, 186, 110, 0.15);
-    color: var(--green);
-    border: 1px solid rgba(76, 186, 110, 0.3);
-    animation: live-pulse 1.5s ease-in-out infinite;
-  }
-
-  @keyframes live-pulse {
-    0%, 100% { opacity: 1; }
-    50%       { opacity: 0.5; }
-  }
-
-  /* ── Thinking log items ── */
-  .think-item {
-    position: relative;
-    padding: 10px 0 10px 16px;
-    border-left: 2px solid #2e2e2e;
-  }
-  .think-item + .think-item { margin-top: 2px; }
-  .think-item::before {
-    content: '';
-    position: absolute;
-    left: -5px; top: 14px;
-    width: 8px; height: 8px;
-    border-radius: 50%;
-    background: #4a4a4a;
-    border: 2px solid var(--bg);
-  }
-  .think-item.tool  { border-left-color: #1e4030; }
-  .think-item.tool::before  { background: #2d7a50; }
-  .think-item.result { border-left-color: var(--amber-dim); }
-  .think-item.result::before { background: var(--amber-dim); }
-
-  .think-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 4px;
-  }
-  .think-badge {
-    font-size: 9px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 2px 6px;
-    border-radius: 2px;
-    background: #252525;
-    color: #909090;
-  }
-  .think-badge.tool   { background: #1a2e22; color: #5cb87a; }
-  .think-badge.result { background: #2e2000; color: var(--amber); }
-  .think-time { font-size: 10px; color: #707070; }
-
-  .think-text {
-    font-size: 12px;
-    line-height: 1.65;
-    color: #c8c8c8;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .think-tool-name {
-    font-size: 12px;
-    color: #5cb87a;
-    font-weight: 600;
-    margin-bottom: 4px;
-  }
-  .think-input {
-    font-size: 11px;
-    color: #aaa;
-    background: #111;
-    border: 1px solid #282828;
-    border-radius: 3px;
-    padding: 6px 8px;
-    white-space: pre-wrap;
-    word-break: break-word;
-    margin-top: 4px;
   }
 </style>
 </head>
@@ -947,7 +834,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span class="logo-tag">Claude Code Orchestrator</span>
     </div>
     <div class="header-right">
-      <button id="theme-toggle" class="theme-toggle">light</button>
       <div id="status-dot" class="status-dot idle"></div>
       <span id="ts" class="timestamp">—</span>
     </div>
@@ -1022,44 +908,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+
+  <div class="section-header" style="margin-top:8px">
+    <span class="section-title">Log</span>
+    <div class="section-line"></div>
+    <span class="section-count" id="log-count">0</span>
+  </div>
+  <div class="log-panel">
+    <div class="log-toolbar">
+      <select id="log-issue-filter" class="log-filter" onchange="window.__logSetFilter(this.value)">
+        <option value="">All issues</option>
+      </select>
+      <button class="log-autoscroll-btn on" id="log-autoscroll-btn" onclick="window.__logToggleAutoscroll()">&#8593; Auto-scroll</button>
+      <button class="log-clear-btn" onclick="window.__logClear()">Clear</button>
+    </div>
+    <div class="log-scroll" id="log-scroll">
+      <div class="log-empty" id="log-empty">No log entries yet</div>
+    </div>
+  </div>
+
   <footer>
-    <span class="footer-left">Refreshes every 3s — click any issue to view comment history</span>
+    <span class="footer-left">Refreshes every 3s</span>
     <span class="footer-right" id="footer-gen">—</span>
   </footer>
 
 </div>
 
-<div id="modal-overlay" class="modal-overlay">
-  <div class="modal-drawer" id="modal-drawer">
-    <div class="modal-header">
-      <div class="modal-header-left">
-        <span id="modal-issue-id" class="modal-issue-id"></span>
-        <span id="modal-issue-title" class="modal-issue-title"></span>
-      </div>
-      <button class="modal-close" id="modal-close-btn">close ×</button>
-    </div>
-    <div class="modal-body" id="modal-body">
-      <div class="comment-placeholder">Select an issue to view comments</div>
-    </div>
-  </div>
-</div>
-
 <script>
-  // ── Theme toggle ──────────────────────────────────────────────────────────
-  (function() {
-    const saved = localStorage.getItem('stokowski-theme') || 'dark';
-    if (saved === 'light') document.documentElement.classList.add('light');
-    document.addEventListener('DOMContentLoaded', function() {
-      const btn = document.getElementById('theme-toggle');
-      btn.textContent = document.documentElement.classList.contains('light') ? 'dark' : 'light';
-      btn.addEventListener('click', function() {
-        const isLight = document.documentElement.classList.toggle('light');
-        localStorage.setItem('stokowski-theme', isLight ? 'light' : 'dark');
-        btn.textContent = isLight ? 'dark' : 'light';
-      });
-    });
-  })();
-
   function esc(s) {
     return String(s)
       .replace(/&/g, '&amp;')
@@ -1078,6 +953,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (s < 60)   return Math.round(s) + 's';
     if (s < 3600) return Math.floor(s/60) + 'm ' + Math.round(s%60) + 's';
     return Math.floor(s/3600) + 'h ' + Math.floor((s%3600)/60) + 'm';
+  }
+
+  function fmtElapsed(isoStr) {
+    if (!isoStr) return '';
+    const diffMs = Date.now() - new Date(isoStr).getTime();
+    const s = Math.floor(diffMs / 1000);
+    if (s < 5)  return 'just now';
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+    return Math.floor(s / 3600) + 'h ago';
   }
 
   function statusPill(status) {
@@ -1224,7 +1109,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const stateInfo = r.state_name ? `<span style="color:var(--muted);font-size:11px;margin-left:8px">${esc(r.state_name)}</span>` : '';
       const projTag = r.project_name ? `<div class="agent-project">${esc(r.project_name)}</div>` : '';
       return `
-      <div class="agent-card" onclick="window.__stokowskiOpenIssue('${esc(r.issue_identifier)}')">
+      <div class="agent-card">
         <div>
           <div class="agent-id">${esc(r.issue_identifier)}</div>
           ${projTag}
@@ -1233,7 +1118,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="agent-status-row">
             ${statusPill(r.status)}${stateInfo}
           </div>
-          <div class="agent-msg">${esc(r.last_message || '—')}</div>
+          <div class="agent-activity">
+            <span class="agent-msg">${esc(r.last_message || '—')}</span>
+            ${r.last_event_at ? `<span class="agent-elapsed">${fmtElapsed(r.last_event_at)}</span>` : ''}
+          </div>
         </div>
         <div class="agent-meta">
           <div class="agent-tokens">${fmt(r.tokens?.total_tokens || 0)} tok</div>
@@ -1295,152 +1183,121 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   refresh();
   setInterval(refresh, 3000);
 
-  // ── Comment drawer ──────────────────────────────────────────────────────
-  const overlay   = document.getElementById('modal-overlay');
-  const drawer    = document.getElementById('modal-drawer');
-  const closeBtn  = document.getElementById('modal-close-btn');
+  // ── Log panel ──────────────────────────────────────────────────────────────
+  let logEntries = [];
+  let logFilter = '';
+  let logAutoScroll = true;
+  let logKnownIssues = new Set();
+  let logClearedSeq = 0;
+  let logLastRenderedFilter = null;
 
-  let _drawerIdentifier = null;
-  let _drawerTimer      = null;
+  window.__logSetFilter = (val) => { logFilter = val || ''; renderLog(); };
+  window.__logClear = () => {
+    const last = logEntries.length > 0 ? logEntries[logEntries.length - 1].seq : 0;
+    logClearedSeq = last;
+    logEntries = [];
+    renderLog();
+  };
+  window.__logToggleAutoscroll = () => {
+    logAutoScroll = !logAutoScroll;
+    const btn = document.getElementById('log-autoscroll-btn');
+    btn.className = 'log-autoscroll-btn' + (logAutoScroll ? ' on' : '');
+    if (logAutoScroll) scrollLogToTop();
+  };
 
-  function _startLivePolling(identifier) {
-    _stopLivePolling();
-    _drawerTimer = setInterval(() => {
-      if (_drawerIdentifier) loadComments(_drawerIdentifier, true);
-    }, 2000);
+  function fmtLogTs(epochSecs) {
+    const d = new Date(epochSecs * 1000);
+    return String(d.getHours()).padStart(2,'0') + ':' +
+           String(d.getMinutes()).padStart(2,'0') + ':' +
+           String(d.getSeconds()).padStart(2,'0');
   }
 
-  function _stopLivePolling() {
-    if (_drawerTimer) { clearInterval(_drawerTimer); _drawerTimer = null; }
+  function scrollLogToTop() {
+    const el = document.getElementById('log-scroll');
+    el.scrollTop = 0;
   }
 
-  function openDrawer(identifier) {
-    _drawerIdentifier = identifier;
-    document.getElementById('modal-issue-id').textContent    = identifier;
-    document.getElementById('modal-issue-title').textContent = '';
-    document.getElementById('modal-body').innerHTML =
-      '<div class="comment-placeholder">Loading…</div>';
-    overlay.classList.add('open');
-    loadComments(identifier);
-    _startLivePolling(identifier);
+  function makeLogRow(e) {
+    const row = document.createElement('div');
+    row.className = 'log-entry';
+    const tag = (e.attrs && e.attrs.linked_to)
+      ? `<span class="log-tag">${esc(e.attrs.linked_to)}</span>` : '';
+    row.innerHTML =
+      `<span class="log-ts">${fmtLogTs(e.ts)}</span>` +
+      `<span class="log-lvl ${esc(e.level)}">${esc(e.level)}</span>` +
+      `<span class="log-msg">${tag}${esc(e.msg)}</span>`;
+    return row;
   }
 
-  function closeDrawer() {
-    _drawerIdentifier = null;
-    _stopLivePolling();
-    overlay.classList.remove('open');
-  }
+  function renderLog() {
+    const visible = logFilter
+      ? logEntries.filter(e => e.attrs && e.attrs.linked_to === logFilter)
+      : logEntries;
 
-  closeBtn.addEventListener('click', closeDrawer);
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeDrawer(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
-  window.__stokowskiOpenIssue = openDrawer;
+    document.getElementById('log-count').textContent = visible.length;
 
-  async function loadComments(identifier, silent = false) {
-    const body = document.getElementById('modal-body');
-    if (!silent) {
-      body.innerHTML = '<div class="comment-placeholder">Loading…</div>';
+    const scroll = document.getElementById('log-scroll');
+    const empty  = document.getElementById('log-empty');
+
+    if (visible.length === 0) {
+      empty.style.display = '';
+      Array.from(scroll.children).forEach(c => { if (c !== empty) c.remove(); });
+      return;
     }
-    try {
-      const res  = await fetch('/api/v1/issues/' + encodeURIComponent(identifier) + '/comments');
-      const data = await res.json();
-      if (!res.ok) {
-        if (!silent) body.innerHTML = '<div class="comment-placeholder">Failed to load comments.</div>';
-        return;
+    empty.style.display = 'none';
+
+    const filterChanged = logLastRenderedFilter !== logFilter;
+    if (filterChanged) {
+      Array.from(scroll.children).forEach(c => { if (c !== empty) c.remove(); });
+    }
+    logLastRenderedFilter = logFilter;
+
+    const renderedCount = scroll.querySelectorAll('.log-entry').length;
+    if (visible.length - renderedCount <= 0) return;
+
+    // Newest entries at end of visible[] — prepend in reverse so most recent is at top
+    const firstEntry = scroll.querySelector('.log-entry');
+    for (let i = visible.length - 1; i >= renderedCount; i--) {
+      scroll.insertBefore(makeLogRow(visible[i]), firstEntry);
+    }
+
+    if (logAutoScroll) scrollLogToTop();
+  }
+
+  function ingestEntry(entry) {
+    if (entry.seq <= logClearedSeq) return;
+    logEntries.push(entry);
+    if (logEntries.length > 1000) logEntries = logEntries.slice(-1000);
+
+    if (entry.attrs && entry.attrs.linked_to) {
+      const id = entry.attrs.linked_to;
+      if (!logKnownIssues.has(id)) {
+        logKnownIssues.add(id);
+        const sel = document.getElementById('log-issue-filter');
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = id;
+        sel.appendChild(opt);
       }
-      document.getElementById('modal-issue-title').textContent = data.issue_title || '';
-      const comments    = data.comments     || [];
-      const thinkingLog = (data.thinking_log || []).slice().reverse();
-      const isRunning   = !!data.is_running;
+    }
 
-      // Stop polling once agent finishes
-      if (!isRunning) _stopLivePolling();
-
-      if (comments.length === 0 && thinkingLog.length === 0) {
-        body.innerHTML = '<div class="comment-placeholder">No activity recorded for this issue yet.</div>';
-        return;
-      }
-
-      const liveTag = isRunning
-        ? '<span class="drawer-live-badge">live</span>'
-        : '';
-
-      let html = '';
-      if (thinkingLog.length > 0) {
-        html += '<div class="drawer-section-header">AI 思考过程 ' + liveTag + '</div>';
-        html += '<div class="comment-list">' + thinkingLog.map(renderThinkingEntry).join('') + '</div>';
-      }
-      if (comments.length > 0) {
-        html += '<div class="drawer-section-header">Linear 评论</div>';
-        html += '<div class="comment-list">' + comments.map(renderComment).join('') + '</div>';
-      }
-      body.innerHTML = html;
-
-    } catch (e) {
-      if (!silent) body.innerHTML = '<div class="comment-placeholder">Failed to load comments.</div>';
+    if (!logFilter || (entry.attrs && entry.attrs.linked_to === logFilter)) {
+      renderLog();
     }
   }
 
-  function fmtThinkTime(ts) {
-    if (!ts) return '';
-    return new Date(ts).toLocaleString('en-US', {
-      month: 'short', day: 'numeric',
-      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-    });
+  function connectLogStream() {
+    const es = new EventSource('/api/v1/logs/stream');
+    es.onmessage = (ev) => {
+      try { ingestEntry(JSON.parse(ev.data)); } catch(e) {}
+    };
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectLogStream, 3000);
+    };
   }
 
-  function renderThinkingEntry(e) {
-    const time = '<span class="think-time">' + esc(fmtThinkTime(e.ts)) + '</span>';
-    if (e.type === 'tool_use') {
-      const inputLines = Object.entries(e.input || {}).map(([k, v]) => k + ': ' + v).join('\\n');
-      return (
-        '<div class="think-item tool">' +
-          '<div class="think-meta"><span class="think-badge tool">tool</span>' + time + '</div>' +
-          '<div class="think-tool-name">' + esc(e.name || '') + '</div>' +
-          (inputLines ? '<div class="think-input">' + esc(inputLines) + '</div>' : '') +
-        '</div>'
-      );
-    }
-    if (e.type === 'result') {
-      return (
-        '<div class="think-item result">' +
-          '<div class="think-meta"><span class="think-badge result">result</span>' + time + '</div>' +
-          '<div class="think-text">' + esc(e.text || '') + '</div>' +
-        '</div>'
-      );
-    }
-    return (
-      '<div class="think-item">' +
-        '<div class="think-meta"><span class="think-badge">assistant</span>' + time + '</div>' +
-        '<div class="think-text">' + esc(e.text || '') + '</div>' +
-      '</div>'
-    );
-  }
-
-  function renderComment(c) {
-    const body = c.body || '';
-    const isTracking = body.includes('<!-- stokowski:state') || body.includes('<!-- stokowski:gate');
-    // Strip hidden HTML comments so machine JSON doesn't pollute the display
-    const display = body.replace(/<!--[\\s\\S]*?-->/g, '').trim();
-    const time = c.createdAt
-      ? new Date(c.createdAt).toLocaleString('en-US', {
-          month: 'short', day: 'numeric',
-          hour: '2-digit', minute: '2-digit', hour12: false,
-        })
-      : '';
-    const badge  = isTracking ? '<span class="comment-badge">stokowski</span>' : '';
-    const cls    = isTracking ? 'tracking' : '';
-    const txtCls = display ? '' : ' muted';
-    const txt    = display || '(empty)';
-    return (
-      '<div class="comment-item ' + cls + '">' +
-        '<div class="comment-meta">' + badge +
-          '<span class="comment-time">' + esc(time) + '</span>' +
-        '</div>' +
-        '<div class="comment-text' + txtCls + '">' + esc(txt) + '</div>' +
-      '</div>'
-    );
-  }
+  connectLogStream();
 </script>
 </body>
 </html>
@@ -1450,6 +1307,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 def create_app(orchestrator: "MultiOrchestrator") -> FastAPI:
     app = FastAPI(title="Stokowski", version="0.1.0")
 
+    log_buffer = LogBuffer(maxlen=500)
+    _handler = LogCaptureHandler(log_buffer)
+    _handler.setLevel(logging.DEBUG)
+    logging.getLogger().addHandler(_handler)
+
     @app.get("/", response_class=HTMLResponse)
     async def dashboard():
         return HTMLResponse(DASHBOARD_HTML)
@@ -1457,6 +1319,27 @@ def create_app(orchestrator: "MultiOrchestrator") -> FastAPI:
     @app.get("/api/v1/state")
     async def api_state():
         return JSONResponse(orchestrator.get_state_snapshot())
+
+    @app.get("/api/v1/logs/stream")
+    async def api_logs_stream():
+        async def generate():
+            # Drain buffered entries first
+            for entry in log_buffer.all_entries():
+                yield f"data: {json.dumps(entry)}\n\n"
+
+            q = log_buffer.subscribe()
+            try:
+                while True:
+                    try:
+                        entry = await asyncio.wait_for(q.get(), timeout=25)
+                        yield f"data: {json.dumps(entry)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                log_buffer.unsubscribe(q)
+
+        return StreamingResponse(generate(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.get("/api/v1/{issue_identifier}")
     async def api_issue(issue_identifier: str):
@@ -1479,16 +1362,6 @@ def create_app(orchestrator: "MultiOrchestrator") -> FastAPI:
     async def api_refresh():
         asyncio.create_task(orchestrator.force_tick())
         return JSONResponse({"ok": True})
-
-    @app.get("/api/v1/issues/{issue_identifier}/comments")
-    async def api_issue_comments(issue_identifier: str):
-        result = await orchestrator.fetch_issue_comments(issue_identifier)
-        if result is None:
-            return JSONResponse(
-                {"error": {"code": "issue_not_found", "message": f"Unknown: {issue_identifier}"}},
-                status_code=404,
-            )
-        return JSONResponse(result)
 
     @app.post("/api/v1/projects/{project_name}/pause")
     async def api_project_pause(project_name: str):

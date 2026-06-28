@@ -100,6 +100,21 @@ HELP_TEXT = """
 """
 
 
+def _fmt_elapsed(iso: str | None) -> str:
+    if not iso:
+        return "—"
+    from datetime import datetime, timezone
+    try:
+        dt = datetime.fromisoformat(iso)
+        s = int((datetime.now(timezone.utc) - dt).total_seconds())
+        if s < 5:   return "just now"
+        if s < 60:  return f"{s}s ago"
+        if s < 3600: return f"{s // 60}m ago"
+        return f"{s // 3600}h ago"
+    except Exception:
+        return "—"
+
+
 def print_status(orch: MultiOrchestrator):
     snap = orch.get_state_snapshot()
     running  = snap["counts"]["running"]
@@ -134,7 +149,8 @@ def print_status(orch: MultiOrchestrator):
     table.add_column("Status", style="green", width=12)
     table.add_column("Turns",  justify="right", width=6)
     table.add_column("Tokens", justify="right", width=10)
-    table.add_column("Last activity", style="dim")
+    table.add_column("Last activity", style="dim", width=10)
+    table.add_column("Message", style="dim")
 
     for r in snap["running"]:
         table.add_row(
@@ -143,6 +159,7 @@ def print_status(orch: MultiOrchestrator):
             r["status"],
             str(r["turn_count"]),
             f"{r['tokens']['total_tokens']:,}",
+            _fmt_elapsed(r.get("last_event_at")),
             r["last_message"][:60] if r["last_message"] else "—",
         )
     for r in snap["retrying"]:
@@ -150,11 +167,11 @@ def print_status(orch: MultiOrchestrator):
             r.get("project_name", "—"),
             r["issue_identifier"],
             f"[blue]retry #{r['attempt']}[/blue]",
-            "—", "—",
+            "—", "—", "—",
             r["error"] or "waiting",
         )
     if not snap["running"] and not snap["retrying"]:
-        table.add_row("—", "—", "idle", "—", "—", "no active agents")
+        table.add_row("—", "—", "idle", "—", "—", "—", "no active agents")
 
     console.print()
     console.print(Panel(
@@ -302,7 +319,7 @@ def _make_footer(orch: MultiOrchestrator) -> Text:
     )
 
 
-async def run_orchestrator(workflow_path: str, port: int | None = None):
+async def run_orchestrator(workflow_path: str, host_ip: str | None = None, port: int | None = None):
     orch = MultiOrchestrator(workflow_path)
     loop = asyncio.get_running_loop()
 
@@ -310,22 +327,33 @@ async def run_orchestrator(workflow_path: str, port: int | None = None):
     kb = KeyboardHandler(orch, loop)
     kb.start()
 
+    # Resolve effective port: CLI flag overrides config; config alone also starts server
+    config_port: int | None = orch.config.server.port if orch.config else None
+    effective_port = port if port is not None else config_port
+    # Resolve host: explicit CLI flag > config server.host > 127.0.0.1
+    config_host: str | None = orch.config.server.host if orch.config else None
+    effective_host_ip = host_ip or config_host or "127.0.0.1"
+
     # Optional web server
     _uvicorn_server = None
     _uvicorn_task = None
-    if port is not None:
+    if effective_port is not None:
         try:
             from .web import create_app
             import uvicorn
 
             app = create_app(orch)
             server_config = uvicorn.Config(
-                app, host="127.0.0.1", port=port, log_level="warning",
+                app, host=effective_host_ip, port=effective_port, log_level="warning",
             )
             _uvicorn_server = uvicorn.Server(server_config)
             _uvicorn_server.install_signal_handlers = lambda: None
             _uvicorn_task = asyncio.create_task(_uvicorn_server.serve())
-            console.print(f"[green]Web dashboard →[/green] http://127.0.0.1:{port}")
+            logging.getLogger("stokowski").info(
+                f"Web dashboard started on http://{effective_host_ip}:{effective_port} "
+                f"(source={'--port' if port is not None else 'config'})"
+            )
+            console.print(f"[green]Web dashboard →[/green] http://{effective_host_ip}:{effective_port}")
         except ImportError:
             console.print(
                 "[yellow]Install web extras for dashboard: pip install stokowski[web][/yellow]"
@@ -380,8 +408,13 @@ def cli():
         help="Path to workflow.yaml or WORKFLOW.md (auto-detected if not specified)",
     )
     parser.add_argument(
+        "--host",
+        default=None,
+        help="Web dashboard host IP (overrides server.host in config; default 127.0.0.1)",
+    )
+    parser.add_argument(
         "--port", type=int, default=None,
-        help="Enable web dashboard on this port",
+        help="Web dashboard port (overrides server.port in config; server would not start unless port is configured in either way)",
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true",
@@ -415,7 +448,7 @@ def cli():
         asyncio.run(dry_run(args.workflow))
     else:
         try:
-            asyncio.run(run_orchestrator(args.workflow, args.port))
+            asyncio.run(run_orchestrator(args.workflow, args.host, args.port))
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted — killing all agents...[/yellow]")
             _force_kill_children()
@@ -464,9 +497,13 @@ async def dry_run(workflow_path: str):
         sys.exit(1)
 
     cfg = workflow.config
+    server_port = cfg.server.port
+    server_host = cfg.server.host or "127.0.0.1"
+    server_info = f"http://{server_host}:{server_port}" if server_port else "disabled"
     console.print("[green]Config valid[/green]")
     console.print(f"  Global max_concurrent_agents: {cfg.agent.max_concurrent_agents}")
     console.print(f"  Polling interval: {cfg.polling.interval_ms}ms")
+    console.print(f"  Web dashboard: {server_info}")
     console.print(f"  Projects: {len(cfg.projects)}")
     console.print()
 
